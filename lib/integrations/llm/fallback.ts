@@ -49,13 +49,13 @@ export function parseRateLimits(value:string,models:ModelSpec[]):Map<string,numb
  }
  return limits;
 }
-export type ModelSpec={provider:'anthropic'|'openai'|'groq'|'gemini';model:string};
+export type ModelSpec={provider:'anthropic'|'openai'|'groq'|'gemini'|'deepseek';model:string};
 export function parseModelChain(value:string):ModelSpec[] {
  const parts=value.split(',').map(x=>x.trim());
  if(parts.length<1||parts.length>5||parts.some(p=>!p))throw new Error('LLM_MODELS must list one to five provider:model entries.');
  const result=parts.map(part=>{
-  const match=/^(anthropic|openai|groq|gemini):([a-zA-Z0-9][a-zA-Z0-9._/-]{0,127})$/.exec(part);
-  if(!match)throw new Error('Each LLM_MODELS entry must be anthropic:model, openai:model, groq:model or gemini:model.');
+  const match=/^(anthropic|openai|groq|gemini|deepseek):([a-zA-Z0-9][a-zA-Z0-9._/-]{0,127})$/.exec(part);
+  if(!match)throw new Error('Each LLM_MODELS entry must be anthropic:model, openai:model, groq:model, gemini:model or deepseek:model.');
   if(match[1]==='gemini' && match[2].includes('/'))throw new Error('Gemini entries must use a model ID, not a resource path.');
   return {provider:match[1] as ModelSpec['provider'],model:match[2]};
  });

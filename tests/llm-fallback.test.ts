@@ -7,6 +7,7 @@ import {migrate} from '../lib/db/migrate';
 import {PGlite} from '@electric-sql/pglite';
 import {openaiRecallModel} from '../lib/integrations/llm/openai';
 import {groqRecallModel} from '../lib/integrations/llm/groq';
+import {deepseekRecallModel} from '../lib/integrations/llm/deepseek';
 import {geminiRecallModel} from '../lib/integrations/llm/gemini';
 import {anthropicRecallModel} from '../lib/integrations/llm/anthropic';
 import Anthropic from '@anthropic-ai/sdk';
@@ -116,6 +117,16 @@ test('Groq serves strict structured output and classifies rate limits for fallba
  assert.equal((sent?.response_format as {json_schema:{strict:boolean}}).json_schema.strict,true);
  const rate:typeof fetch=async()=>new Response('',{status:429});
  await assert.rejects(groqRecallModel('qwen/example','test-key',rate).complete(req),ModelUnavailableError);
+});
+test('DeepSeek uses JSON mode with the schema in the prompt and classifies failures',async()=>{
+ let sent:{response_format:{type:string};messages:{content:string}[]}|undefined;
+ const ok:typeof fetch=async (_url,init)=>{sent=JSON.parse(String(init?.body));return Response.json({model:'deepseek-chat',choices:[{finish_reason:'stop',message:{content:'{"answer":"ok"}'}}]});};
+ const result=await deepseekRecallModel('deepseek-chat','test-key',ok).complete(req);
+ assert.equal(result.model,'deepseek:deepseek-chat');assert.deepEqual(result.output,{answer:'ok'});
+ assert.equal(sent?.response_format.type,'json_object');assert.match(sent!.messages[0].content,/JSON Schema/);
+ await assert.rejects(deepseekRecallModel('deepseek-chat','k',async()=>new Response('',{status:429})).complete(req),ModelUnavailableError);
+ await assert.rejects(deepseekRecallModel('deepseek-chat','k',async()=>new Response('',{status:401})).complete(req),/not valid/);
+ assert.equal(parseModelChain('deepseek:deepseek-chat')[0].provider,'deepseek');
 });
 test('OpenAI Responses adapter uses strict JSON, disables storage, and distinguishes quota from request rejection',async()=>{
  let requestBody:Record<string,unknown>|undefined;

@@ -9,7 +9,7 @@ function aiConfiguration():{ok:boolean;detail:string} {
  const chain=process.env.LLM_MODELS?.trim();
  if(!chain){if(set('LLM_RATE_LIMITS'))return {ok:false,detail:'LLM_MODELS is required when LLM_RATE_LIMITS is set'};return {ok:set('ANTHROPIC_API_KEY'),detail:set('ANTHROPIC_API_KEY')?'Default Anthropic API key is set':'Set LLM_MODELS and its provider keys, or ANTHROPIC_API_KEY for the default model'};}
  try{
-  const models=parseModelChain(chain);parseRateLimits(process.env.LLM_RATE_LIMITS??'',models);const keys={anthropic:'ANTHROPIC_API_KEY',openai:'OPENAI_API_KEY',groq:'GROQ_API_KEY',gemini:'GEMINI_API_KEY'};
+  const models=parseModelChain(chain);parseRateLimits(process.env.LLM_RATE_LIMITS??'',models);const keys={anthropic:'ANTHROPIC_API_KEY',openai:'OPENAI_API_KEY',groq:'GROQ_API_KEY',gemini:'GEMINI_API_KEY',deepseek:'DEEPSEEK_API_KEY'};
   const missing=[...new Set(models.map(m=>keys[m.provider]).filter(key=>!set(key)))];
   return {ok:missing.length===0,detail:missing.length?`Missing keys: ${missing.join(', ')}`:`${models.length} configured model(s); credentials present (not live-tested)`};
  }catch{return {ok:false,detail:'LLM_MODELS or LLM_RATE_LIMITS is invalid; check the configured model chain and rate limits'};}

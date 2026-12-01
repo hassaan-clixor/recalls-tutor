@@ -4,6 +4,7 @@ import {fallbackModel,ModelUnavailableError,parseModelChain,parseRateLimits,retr
 import {openaiRecallModel} from './openai';
 import {groqRecallModel} from './groq';
 import {geminiRecallModel} from './gemini';
+import {deepseekRecallModel} from './deepseek';
 import {databaseCooldowns,databaseRateLimits} from './cooldowns';
 import {getDatabase} from '../../db/client';
 // Production AI drafting: the Claude API through the official SDK, with JSON output constrained by the request's
@@ -57,9 +58,9 @@ export function defaultRecallModel():RecallModel {
  if(!configured){if(process.env.LLM_RATE_LIMITS?.trim())throw new Error('LLM_MODELS must be configured to use LLM_RATE_LIMITS.');return process.env.ANTHROPIC_API_KEY?anthropicRecallModel():claudeCliModel();}
  const specs=parseModelChain(configured),limits=parseRateLimits(process.env.LLM_RATE_LIMITS??'',specs);
  const models=specs.map(spec=>{
-  const key=spec.provider==='anthropic'?process.env.ANTHROPIC_API_KEY:spec.provider==='openai'?process.env.OPENAI_API_KEY:spec.provider==='groq'?process.env.GROQ_API_KEY:process.env.GEMINI_API_KEY;
+  const key=spec.provider==='anthropic'?process.env.ANTHROPIC_API_KEY:spec.provider==='openai'?process.env.OPENAI_API_KEY:spec.provider==='groq'?process.env.GROQ_API_KEY:spec.provider==='deepseek'?process.env.DEEPSEEK_API_KEY:process.env.GEMINI_API_KEY;
   if(!key)throw new Error(`Missing API key for configured ${spec.provider} model.`);
-  return spec.provider==='anthropic'?anthropicRecallModel(new Anthropic({apiKey:key,maxRetries:0}),'medium',spec.model):spec.provider==='openai'?openaiRecallModel(spec.model,key):spec.provider==='groq'?groqRecallModel(spec.model,key):geminiRecallModel(spec.model,key);
+  return spec.provider==='anthropic'?anthropicRecallModel(new Anthropic({apiKey:key,maxRetries:0}),'medium',spec.model):spec.provider==='openai'?openaiRecallModel(spec.model,key):spec.provider==='groq'?groqRecallModel(spec.model,key):spec.provider==='deepseek'?deepseekRecallModel(spec.model,key):geminiRecallModel(spec.model,key);
  });
  const db=getDatabase();return fallbackModel(models,databaseCooldowns(db),limits.size?databaseRateLimits(db,limits):undefined);
 }
