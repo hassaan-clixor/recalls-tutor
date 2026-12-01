@@ -19,7 +19,7 @@ export default async function BillingPage(props:PageProps<'/studio/billing'>) {
  const key=process.env.STRIPE_SECRET_KEY??'',configured=Boolean(key),webhook=Boolean(process.env.STRIPE_WEBHOOK_SECRET);
  return <StudioShell current="billing" actor={actor} title="Billing" sub="Plans and prices, subscriptions, refunds and disputes. Stripe webhooks decide who has paid access.">
   <BillingTabs current="plans"/>
-  <p className={`studio-feedback${configured&&webhook?'':' catalogue-warn'}`}>{configured?`Stripe connected in ${key.startsWith('sk_live_')?'live':'test'} mode.`:'Stripe is not connected: prices can be set, but checkout stays closed until STRIPE_SECRET_KEY is added.'}{configured&&!webhook?' The webhook secret (STRIPE_WEBHOOK_SECRET) is missing, so payments cannot grant access yet.':''}</p>
+  <p className={`studio-feedback${configured&&webhook?'':' catalogue-warn'}`}>{configured?`Stripe connected in ${/^(sk|rk)_live_/.test(key)?'live':'test'} mode.`:'Stripe is not connected: prices can be set, but checkout stays closed until STRIPE_SECRET_KEY is added.'}{configured&&!webhook?' The webhook secret (STRIPE_WEBHOOK_SECRET) is missing, so payments cannot grant access yet.':''}</p>
   <BillingActions configured={configured}/>
   <div className="catalogue-columns"><div><section className="catalogue-panel"><h2>Plans and prices (USD)</h2><PlansEditor exams={data.exams} plans={data.plans}/></section></div>
    <div><section className="catalogue-panel"><h2>Alerts</h2><BillingAlerts alerts={data.alerts}/></section>

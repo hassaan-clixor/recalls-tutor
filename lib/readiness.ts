@@ -23,7 +23,7 @@ export async function readiness(db:Database|null):Promise<{ready:boolean;checks:
   {name:'Sign-in address',required:true,ok:auth.startsWith('https://'),detail:auth.startsWith('https://')?auth:'BETTER_AUTH_URL must be the same https address'},
   {name:'Sign-in secret',required:true,ok:(process.env.BETTER_AUTH_SECRET??'').length>=32,detail:'BETTER_AUTH_SECRET: a random value of 32 characters or more'},
   {name:'Email',required:true,ok:set('RESEND_API_KEY')&&set('AUTH_EMAIL_FROM'),detail:'RESEND_API_KEY and AUTH_EMAIL_FROM (an address on the verified domain)'},
-  {name:'Stripe',required:true,ok:stripe.startsWith('sk_live_')||(stripe.startsWith('sk_test_')&&process.env.STRIPE_ALLOW_TEST_MODE==='true'),detail:stripe.startsWith('sk_live_')?'Live key':stripe.startsWith('sk_test_')?'Test key (staging only, needs STRIPE_ALLOW_TEST_MODE=true)':'STRIPE_SECRET_KEY is missing'},
+  {name:'Stripe',required:true,ok:/^(sk|rk)_live_/.test(stripe)||(/^(sk|rk)_test_/.test(stripe)&&process.env.STRIPE_ALLOW_TEST_MODE==='true'),detail:/^(sk|rk)_live_/.test(stripe)?'Live key':/^(sk|rk)_test_/.test(stripe)?'Test key (staging only, needs STRIPE_ALLOW_TEST_MODE=true)':'STRIPE_SECRET_KEY is missing'},
   {name:'Stripe webhook',required:true,ok:set('STRIPE_WEBHOOK_SECRET'),detail:'STRIPE_WEBHOOK_SECRET from the endpoint /api/webhooks/stripe'},
   {name:'Scheduled jobs',required:true,ok:(process.env.CRON_SECRET??'').length>=24,detail:'CRON_SECRET: a random value of 24 characters or more (Vercel Cron sends it)'},
   {name:'AI text models',required:true,ok:ai.ok,detail:ai.detail},

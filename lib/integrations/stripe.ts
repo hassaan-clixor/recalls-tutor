@@ -115,7 +115,7 @@ export function stripeRestGateway(secretKey:string,fetcher:typeof fetch=fetch):S
 export function stripeGateway():StripeGateway|null {
  const key=process.env.STRIPE_SECRET_KEY;
  if(!key)return null;
- if(process.env.NODE_ENV==='production'&&!key.startsWith('sk_live_')&&process.env.STRIPE_ALLOW_TEST_MODE!=='true')throw new Error('Production requires a live Stripe key, or STRIPE_ALLOW_TEST_MODE=true for staging.');
+ if(process.env.NODE_ENV==='production'&&!/^(sk|rk)_live_/.test(key)&&process.env.STRIPE_ALLOW_TEST_MODE!=='true')throw new Error('Production requires a live Stripe key, or STRIPE_ALLOW_TEST_MODE=true for staging.');
  return stripeRestGateway(key);
 }
 // BILL-4: verify the Stripe-Signature header (HMAC-SHA256 of "timestamp.body") with a 5-minute tolerance.
