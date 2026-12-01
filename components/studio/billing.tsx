@@ -1,24 +1,24 @@
 'use client';
 import {useActionState,useEffect,useState,useTransition} from 'react';
 import {useRouter} from 'next/navigation';
-import {reconcile,refund,resolveAlert,retryEvent,savePrice,syncPrices} from '@/app/studio/billing/actions';
+import {addBundle,reconcile,refund,resolveAlert,retryEvent,savePrice,syncPrices} from '@/app/studio/billing/actions';
 type Result={error?:string;success?:string};
 function Notice({state}:{state:Result}){return <>{state.error&&<p className="studio-feedback studio-error" role="alert">{state.error}</p>}{state.success&&<p className="studio-feedback" role="status">{state.success}</p>}</>;}
 function useRefresh(state:Result){const router=useRouter();useEffect(()=>{if(state.success)router.refresh();},[state,router]);}
 const usd=(cents:number)=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(cents/100);
 const when=(v:string)=>new Date(v).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'});
-type Plan={id:string;examId:string;months:number;kind?:string;priceCents:number;active:boolean;stripePriceId:string|null;createdAt:string;subscribers:number};
-function PriceRow({examId,months,current,kind='subscription'}:{examId:string;months:number;current:Plan|undefined;kind?:'subscription'|'pass'}){
+type Plan={id:string;examId:string;months:number;kind?:string;bundleId?:string|null;priceCents:number;active:boolean;stripePriceId:string|null;createdAt:string;subscribers:number};
+function PriceRow({examId,months,current,kind='subscription',bundleId=''}:{examId:string;months:number;current:Plan|undefined;kind?:'subscription'|'pass';bundleId?:string}){
  const[state,action,pending]=useActionState(savePrice,{});useRefresh(state);
- return <form action={action} className="billing-price"><input type="hidden" name="examId" value={examId}/><input type="hidden" name="months" value={months}/><input type="hidden" name="kind" value={kind}/>
+ return <form action={action} className="billing-price"><input type="hidden" name="examId" value={examId}/><input type="hidden" name="months" value={months}/><input type="hidden" name="kind" value={kind}/><input type="hidden" name="bundleId" value={bundleId}/>
   <label className="studio-field">{kind==='pass'?`${months}-month pass · pays once, no renewal`:months===1?'1 month · optional':`${months} months`}{months===6?' · highlighted as best value':''}<span className="billing-money">$<input name="price" inputMode="decimal" defaultValue={current?(current.priceCents/100).toFixed(2):''} placeholder="Not on sale"/></span>
    <span className="studio-help">{current?`${usd(Math.round(current.priceCents/months))}/month · ${current.stripePriceId?'in Stripe':'not in Stripe yet'} · ${current.subscribers} active subscriber${current.subscribers===1?'':'s'}`:'Leave blank to keep this duration off sale.'}</span></label>
   <button className="studio-button studio-button-secondary" disabled={pending}>{pending?'Saving…':'Save'}</button><Notice state={state}/></form>;
 }
 export function PlansEditor({exams,plans}:{exams:{id:string;name:string}[];plans:Plan[]}){
- return <>{exams.map(e=><div key={e.id} className="billing-exam"><h3>{e.name}</h3>{[1,3,6,12].map(m=><PriceRow key={m} examId={e.id} months={m} current={plans.find(p=>p.examId===e.id&&p.months===m&&p.active&&(p.kind??'subscription')==='subscription')}/>)}
-  <details className="studio-history"><summary>One-time passes (optional)</summary>{[3,6,12].map(m=><PriceRow key={`pass${m}`} kind="pass" examId={e.id} months={m} current={plans.find(p=>p.examId===e.id&&p.months===m&&p.active&&p.kind==='pass')}/>)}</details>
-  {plans.some(p=>p.examId===e.id&&!p.active)&&<details className="studio-history"><summary>Earlier prices</summary><ol>{plans.filter(p=>p.examId===e.id&&!p.active).map(p=><li key={p.id}><strong>{p.months} months · {usd(p.priceCents)}</strong><time>set {when(p.createdAt)} · {p.subscribers} still subscribed</time></li>)}</ol></details>}</div>)}
+ return <>{exams.map(e=><div key={e.id} className="billing-exam"><h3>{e.name}</h3>{[1,3,6,12].map(m=><PriceRow key={m} examId={e.id} months={m} current={plans.find(p=>p.examId===e.id&&p.months===m&&p.active&&!p.bundleId&&(p.kind??'subscription')==='subscription')}/>)}
+  <details className="studio-history"><summary>One-time passes (optional)</summary>{[3,6,12].map(m=><PriceRow key={`pass${m}`} kind="pass" examId={e.id} months={m} current={plans.find(p=>p.examId===e.id&&p.months===m&&p.active&&!p.bundleId&&p.kind==='pass')}/>)}</details>
+  {plans.some(p=>p.examId===e.id&&!p.active&&!p.bundleId)&&<details className="studio-history"><summary>Earlier prices</summary><ol>{plans.filter(p=>p.examId===e.id&&!p.active&&!p.bundleId).map(p=><li key={p.id}><strong>{p.months} months · {usd(p.priceCents)}</strong><time>set {when(p.createdAt)} · {p.subscribers} still subscribed</time></li>)}</ol></details>}</div>)}
   <p className="studio-help">Changing a price creates a new Stripe Price. Existing subscribers keep the price they signed up on.</p></>;
 }
 export function BillingActions({configured}:{configured:boolean}){
@@ -52,4 +52,13 @@ export function FailedEvents({events}:{events:{id:string;type:string;error:strin
  if(!events.length)return <p className="studio-help">All Stripe events have been processed.</p>;
  return <><ul className="security-list">{events.map(e=><li key={e.id}><div className="security-row"><strong>{e.type}</strong><span>{e.attempts} attempt{e.attempts===1?'':'s'}</span></div><p className="studio-help">{e.id} · {e.error??'Not processed yet'}</p>
   <button type="button" className="studio-link-button" disabled={busy} onClick={()=>start(async()=>{const r=await retryEvent(e.id);setState(r);if(!r.error)router.refresh();})}>Retry now</button></li>)}</ul><Notice state={state}/></>;
+}
+
+export function BundleManager({bundles,exams,plans}:{bundles:{id:string;name:string;examNames:string[]}[];exams:{id:string;name:string}[];plans:Plan[]}){
+ const[state,action,pending]=useActionState(addBundle,{});useRefresh(state);
+ return <>{bundles.map(b=>{const first=plans.find(p=>p.bundleId===b.id)?.examId??'';return <div key={b.id} className="billing-exam"><h3>{b.name}</h3><p className="studio-help">{b.examNames.join(' + ')}. One subscription gives access to every exam in the bundle.</p>
+   {[1,3,6,12].map(m=><PriceRow key={m} examId={first} bundleId={b.id} months={m} current={plans.find(p=>p.bundleId===b.id&&p.months===m&&p.active)}/>)}</div>;})}
+  <form action={action} className="billing-price"><fieldset className="studio-field"><legend>New bundle</legend><label className="studio-field">Name<input name="name" required maxLength={80} placeholder="MRCOG Part 1 + Part 2"/></label>
+   {exams.map(e=><label key={e.id} className="studio-check"><input type="checkbox" name="examIds" value={e.id}/> {e.name}</label>)}</fieldset>
+   <button className="studio-button studio-button-secondary" disabled={pending}>{pending?'Creating…':'Create bundle'}</button><Notice state={state}/></form></>;
 }

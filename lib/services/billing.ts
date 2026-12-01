@@ -8,7 +8,7 @@ import {convertReferral} from './referrals';
 export const GRACE_DAYS=7;
 const RENEWAL_BUFFER_MS=24*60*60*1000,DAY_MS=24*60*60*1000;
 const MONTHS=[1,3,6,12];// BILL-8: 1 month is optional
-async function requireSuperAdmin(db:Database,actorId:string) {
+export async function requireSuperAdmin(db:Database,actorId:string) {
  const [actor]=await db.query(`SELECT 1 FROM app_users a JOIN auth_users u ON u.id=a.auth_id WHERE a.id=$1 AND a.role='super_admin' AND a.status='active' AND u.email_verified=true AND u.two_factor_enabled=true`,[actorId]);
  if(!actor)throw new Error('Only a Super Admin can manage billing.');
 }
@@ -18,18 +18,22 @@ async function audit(db:Database,actorId:string,entityId:string,action:string,af
 function requireGateway(gateway:StripeGateway|null):StripeGateway {if(!gateway)throw new Error('Stripe is not configured. Add STRIPE_SECRET_KEY to enable billing.');return gateway;}
 
 // ---- BILL-1: plans and prices ----
-export async function setPlanPrice(db:Database,gateway:StripeGateway|null,actorId:string,input:{examId:string;months:number;priceCents:number|null;kind?:'subscription'|'pass'}) {
- requireId(input.examId);const kind=input.kind==='pass'?'pass':'subscription';
+export async function setPlanPrice(db:Database,gateway:StripeGateway|null,actorId:string,input:{examId:string;months:number;priceCents:number|null;kind?:'subscription'|'pass';bundleId?:string|null}) {
+ const kind=input.kind==='pass'?'pass':'subscription',bundleId=input.bundleId??null;
+ if(bundleId){requireId(bundleId);if(kind==='pass')throw new Error('Bundles are sold as subscriptions.');}else requireId(input.examId);
  if(!MONTHS.includes(input.months))throw new Error('Plans are 1, 3, 6 or 12 months.');
  if(input.priceCents!==null&&(!Number.isInteger(input.priceCents)||input.priceCents<100||input.priceCents>1000000))throw new Error('Enter a price between $1 and $10,000.');
  const change=await db.transaction(async tx=>{
   await requireSuperAdmin(tx,actorId);
-  if(!(await tx.query('SELECT 1 FROM exams WHERE id=$1',[input.examId])).length)throw new Error('Exam not found.');
-  const [old]=await tx.query<{id:string;stripe_price_id:string|null;price_cents:number}>('UPDATE plans SET active=false WHERE exam_id=$1 AND months=$2 AND kind=$3 AND active RETURNING id,stripe_price_id,price_cents',[input.examId,input.months,kind]);
+  // A bundle plan is stored against the bundle's first exam; the subscription then grants every exam in the bundle.
+  let examId=input.examId;
+  if(bundleId){const [first]=await tx.query<{exam_id:string}>('SELECT be.exam_id FROM bundle_exams be JOIN bundles b ON b.id=be.bundle_id WHERE b.id=$1 AND b.active ORDER BY be.position LIMIT 1',[bundleId]);if(!first)throw new Error('Bundle not found.');examId=first.exam_id;}
+  if(!(await tx.query('SELECT 1 FROM exams WHERE id=$1',[examId])).length)throw new Error('Exam not found.');
+  const [old]=await tx.query<{id:string;stripe_price_id:string|null;price_cents:number}>('UPDATE plans SET active=false WHERE exam_id=$1 AND months=$2 AND kind=$3 AND bundle_id IS NOT DISTINCT FROM $4 AND active RETURNING id,stripe_price_id,price_cents',[examId,input.months,kind,bundleId]);
   let planId:string|null=null;
   // A new row (and later a new Stripe Price) per change: existing subscribers keep the price they signed up on.
-  if(input.priceCents!==null)planId=(await tx.query<{id:string}>('INSERT INTO plans(exam_id,months,price_cents,active,kind) VALUES($1,$2,$3,true,$4) RETURNING id',[input.examId,input.months,input.priceCents,kind]))[0].id;
-  await audit(tx,actorId,planId??old?.id??input.examId,input.priceCents===null?'plan.withdrawn':'plan.price_set',{examId:input.examId,months:input.months,kind,priceCents:input.priceCents,previousCents:old?.price_cents??null});
+  if(input.priceCents!==null)planId=(await tx.query<{id:string}>('INSERT INTO plans(exam_id,months,price_cents,active,kind,bundle_id) VALUES($1,$2,$3,true,$4,$5) RETURNING id',[examId,input.months,input.priceCents,kind,bundleId]))[0].id;
+  await audit(tx,actorId,planId??old?.id??examId,input.priceCents===null?'plan.withdrawn':'plan.price_set',{examId,bundleId,months:input.months,kind,priceCents:input.priceCents,previousCents:old?.price_cents??null});
   return {planId,oldPriceId:old?.stripe_price_id??null};
  });
  if(!gateway)return {synced:false};
@@ -37,10 +41,11 @@ export async function setPlanPrice(db:Database,gateway:StripeGateway|null,actorI
  return {synced:change.planId?await pushPlanToStripe(db,gateway,change.planId).then(()=>true,()=>false):true};
 }
 async function pushPlanToStripe(db:Database,gateway:StripeGateway,planId:string) {
- const [plan]=await db.query<{id:string;exam_id:string;months:number;price_cents:number;stripe_price_id:string|null;product:string|null;name:string;kind:string}>('SELECT p.id,p.exam_id,p.months,p.price_cents,p.stripe_price_id,p.kind,e.stripe_product_id AS product,e.name FROM plans p JOIN exams e ON e.id=p.exam_id WHERE p.id=$1',[planId]);
+ const [plan]=await db.query<{id:string;exam_id:string;months:number;price_cents:number;stripe_price_id:string|null;product:string|null;name:string;kind:string;bundle_id:string|null;bundle_product:string|null;bundle_name:string|null}>('SELECT p.id,p.exam_id,p.months,p.price_cents,p.stripe_price_id,p.kind,p.bundle_id,e.stripe_product_id AS product,e.name,b.stripe_product_id AS bundle_product,b.name AS bundle_name FROM plans p JOIN exams e ON e.id=p.exam_id LEFT JOIN bundles b ON b.id=p.bundle_id WHERE p.id=$1',[planId]);
  if(!plan||plan.stripe_price_id)return;
- let product=plan.product;
- if(!product){product=(await gateway.createProduct({name:`${plan.name} recall question bank`,examId:plan.exam_id})).id;await db.query('UPDATE exams SET stripe_product_id=$2 WHERE id=$1 AND stripe_product_id IS NULL',[plan.exam_id,product]);}
+ let product=plan.bundle_id?plan.bundle_product:plan.product;
+ if(!product&&plan.bundle_id){product=(await gateway.createProduct({name:`${plan.bundle_name} bundle`,examId:plan.bundle_id})).id;await db.query('UPDATE bundles SET stripe_product_id=$2 WHERE id=$1 AND stripe_product_id IS NULL',[plan.bundle_id,product]);}
+ else if(!product){product=(await gateway.createProduct({name:`${plan.name} recall question bank`,examId:plan.exam_id})).id;await db.query('UPDATE exams SET stripe_product_id=$2 WHERE id=$1 AND stripe_product_id IS NULL',[plan.exam_id,product]);}
  const price=await gateway.createPrice({product,unitAmount:plan.price_cents,months:plan.months,planId:plan.id,oneTime:plan.kind==='pass'});
  await db.query('UPDATE plans SET stripe_price_id=$2 WHERE id=$1',[plan.id,price.id]);
 }
@@ -57,9 +62,11 @@ export async function startCheckout(db:Database,gateway:StripeGateway|null,userI
  const [user]=await db.query<{email:string;name:string;verified:boolean;status:string}>('SELECT u.email,u.name,u.email_verified AS verified,a.status FROM app_users a JOIN auth_users u ON u.id=a.auth_id WHERE a.id=$1',[userId]);
  if(!user||user.status!=='active')throw new Error('This account cannot make purchases.');
  if(!user.verified)throw new Error('Verify your email address before buying a plan.');// AUTH-1
- const [plan]=await db.query<{exam_id:string;stripe_price_id:string|null;kind:string;months:number}>('SELECT exam_id,stripe_price_id,kind,months FROM plans WHERE id=$1 AND active',[input.planId]);
+ const [plan]=await db.query<{exam_id:string;stripe_price_id:string|null;kind:string;months:number;bundle_id:string|null}>('SELECT exam_id,stripe_price_id,kind,months,bundle_id FROM plans WHERE id=$1 AND active',[input.planId]);
  if(!plan?.stripe_price_id)throw new Error('This plan is not available to buy yet.');
- if((await db.query(`SELECT 1 FROM subscriptions WHERE user_id=$1 AND exam_id=$2 AND status IN ('active','trialing','past_due') AND access_hold IS NULL`,[userId,plan.exam_id])).length)throw new Error('You already have a plan for this exam. Manage it in My plans.');
+ const examIds=plan.bundle_id?(await db.query<{exam_id:string}>('SELECT exam_id FROM bundle_exams WHERE bundle_id=$1',[plan.bundle_id])).map(r=>r.exam_id):[plan.exam_id];
+ const alreadyCovered=async(q:Database)=>(await q.query(`SELECT 1 FROM entitlements WHERE user_id=$1 AND exam_id=ANY($2::uuid[]) AND subscription_id IS NOT NULL AND revoked_at IS NULL AND ends_at>now()`,[userId,examIds])).length>0;
+ if((await db.query(`SELECT 1 FROM subscriptions WHERE user_id=$1 AND exam_id=$2 AND status IN ('active','trialing','past_due') AND access_hold IS NULL`,[userId,plan.exam_id])).length||await alreadyCovered(db))throw new Error('You already have a plan for this exam. Manage it in My plans.');
  // BILL-6: a code from our site or an emailed link is checked here; Stripe checks it again at payment.
  const coupon=input.promoCode?.trim()?await usableCoupon(db,userId,plan.exam_id,input.promoCode):null;
  // Revenue by sitting: remember which sitting page the purchase started from.
@@ -77,7 +84,7 @@ export async function startCheckout(db:Database,gateway:StripeGateway|null,userI
    const [reservation]=await tx.query<{attempt_id:string;session_id:string|null;checkout_input:typeof checkoutInput;too_old:boolean}>(`SELECT attempt_id,session_id,checkout_input,created_at<now()-interval '23 hours' AS too_old FROM checkout_reservations WHERE user_id=$1 AND exam_id=$2 FOR UPDATE`,[userId,plan.exam_id]);
    // Another request may remove an expired reservation between our insert and row lock.
    if(!reservation)return null;
-   if((await tx.query(`SELECT 1 FROM subscriptions WHERE user_id=$1 AND exam_id=$2 AND status IN ('active','trialing','past_due') AND access_hold IS NULL`,[userId,plan.exam_id])).length)throw new Error('You already have a plan for this exam. Manage it in My plans.');
+   if((await tx.query(`SELECT 1 FROM subscriptions WHERE user_id=$1 AND exam_id=$2 AND status IN ('active','trialing','past_due') AND access_hold IS NULL`,[userId,plan.exam_id])).length||await alreadyCovered(tx))throw new Error('You already have a plan for this exam. Manage it in My plans.');
    if(reservation.session_id){
     const session=await stripe.retrieveCheckoutSession(reservation.session_id);
     if(session.customer!==customer.id||session.clientReferenceId!==userId)throw new Error('Your checkout could not be verified. Contact support.');
@@ -166,6 +173,14 @@ export async function syncSubscription(db:Database,gateway:StripeGateway,stripeS
    else {entitlementId=(await tx.query<{id:string}>(`INSERT INTO entitlements(user_id,exam_id,source,starts_at,ends_at,subscription_id) VALUES($1,$2,'subscription',$3,$4,$5) RETURNING id`,[userId,plan.exam_id,start.toISOString(),window.endsAt.toISOString(),row.id]))[0].id;
     await tx.query('UPDATE subscriptions SET entitlement_id=$2 WHERE id=$1',[row.id,entitlementId]);}
   } else if(entitlementId)await tx.query('UPDATE entitlements SET revoked_at=COALESCE(revoked_at,now()) WHERE id=$1',[entitlementId]);
+  // A bundle also grants every other exam it contains, on the same dates.
+  for(const other of await tx.query<{exam_id:string}>('SELECT be.exam_id FROM plans p JOIN bundle_exams be ON be.bundle_id=p.bundle_id WHERE p.id=$1 AND be.exam_id<>$2',[plan.id,plan.exam_id])) {
+   const [extra]=await tx.query<{id:string}>('SELECT id FROM entitlements WHERE subscription_id=$1 AND exam_id=$2',[row.id,other.exam_id]);
+   if(window.endsAt) {
+    if(extra)await tx.query('UPDATE entitlements SET ends_at=$2,revoked_at=NULL,starts_at=LEAST(starts_at,$3) WHERE id=$1',[extra.id,window.endsAt.toISOString(),start.toISOString()]);
+    else await tx.query(`INSERT INTO entitlements(user_id,exam_id,source,starts_at,ends_at,subscription_id) VALUES($1,$2,'subscription',$3,$4,$5)`,[userId,other.exam_id,start.toISOString(),window.endsAt.toISOString(),row.id]);
+   } else if(extra)await tx.query('UPDATE entitlements SET revoked_at=COALESCE(revoked_at,now()) WHERE id=$1',[extra.id]);
+  }
   await audit(tx,userId,row.id,'subscription.synced',{status:s.status,cancelAtPeriodEnd:s.cancelAtPeriodEnd,accessUntil:window.endsAt?.toISOString()??null,hold});
   return row.id;
  });
@@ -310,8 +325,8 @@ export async function retryWebhookEvent(db:Database,gateway:StripeGateway|null,a
 // ---- Student: My plans ----
 export type MyPlan={id:string;examName:string;months:number;priceCents:number;status:string;periodEnd:string|null;autoRenew:boolean;graceUntil:string|null;accessUntil:string|null;hold:string|null};
 export async function listMyPlans(db:Database,userId:string):Promise<MyPlan[]> {
- return db.query<MyPlan>(`SELECT s.id,e.name AS "examName",p.months,p.price_cents AS "priceCents",s.status,s.current_period_end::text AS "periodEnd",NOT s.cancel_at_period_end AS "autoRenew",s.grace_until::text AS "graceUntil",
-  CASE WHEN n.revoked_at IS NULL AND n.ends_at>now() THEN n.ends_at::text END AS "accessUntil",s.access_hold AS hold FROM subscriptions s JOIN exams e ON e.id=s.exam_id JOIN plans p ON p.id=s.plan_id LEFT JOIN entitlements n ON n.id=s.entitlement_id WHERE s.user_id=$1 ORDER BY s.created_at DESC`,[userId]);
+ return db.query<MyPlan>(`SELECT s.id,COALESCE(b.name,e.name) AS "examName",p.months,p.price_cents AS "priceCents",s.status,s.current_period_end::text AS "periodEnd",NOT s.cancel_at_period_end AS "autoRenew",s.grace_until::text AS "graceUntil",
+  CASE WHEN n.revoked_at IS NULL AND n.ends_at>now() THEN n.ends_at::text END AS "accessUntil",s.access_hold AS hold FROM subscriptions s JOIN exams e ON e.id=s.exam_id JOIN plans p ON p.id=s.plan_id LEFT JOIN bundles b ON b.id=p.bundle_id LEFT JOIN entitlements n ON n.id=s.entitlement_id WHERE s.user_id=$1 ORDER BY s.created_at DESC`,[userId]);
 }
 export async function setAutoRenew(db:Database,gateway:StripeGateway|null,userId:string,subscriptionId:string,autoRenew:boolean) {
  requireId(subscriptionId);const stripe=requireGateway(gateway);
@@ -371,7 +386,7 @@ export async function reconcileBilling(db:Database,gateway:StripeGateway,actorId
 export async function getBillingAdmin(db:Database,actorId:string,search:string) {
  await requireSuperAdmin(db,actorId);
  const exams=await db.query<{id:string;name:string;product:string|null}>('SELECT id,name,stripe_product_id AS product FROM exams ORDER BY name');
- const plans=await db.query<{id:string;examId:string;months:number;kind:string;priceCents:number;active:boolean;stripePriceId:string|null;createdAt:string;subscribers:number}>(`SELECT p.id,p.exam_id AS "examId",p.months,p.kind,p.price_cents AS "priceCents",p.active,p.stripe_price_id AS "stripePriceId",p.created_at::text AS "createdAt",(SELECT count(*)::int FROM subscriptions s WHERE s.plan_id=p.id AND s.status IN ('active','trialing','past_due')) AS subscribers FROM plans p ORDER BY p.months,p.created_at DESC`);
+ const plans=await db.query<{id:string;examId:string;months:number;kind:string;bundleId:string|null;priceCents:number;active:boolean;stripePriceId:string|null;createdAt:string;subscribers:number}>(`SELECT p.id,p.exam_id AS "examId",p.months,p.kind,p.bundle_id AS "bundleId",p.price_cents AS "priceCents",p.active,p.stripe_price_id AS "stripePriceId",p.created_at::text AS "createdAt",(SELECT count(*)::int FROM subscriptions s WHERE s.plan_id=p.id AND s.status IN ('active','trialing','past_due')) AS subscribers FROM plans p ORDER BY p.months,p.created_at DESC`);
  const q=search.trim().toLowerCase();
  const subscriptions=await db.query<{id:string;email:string;examName:string;months:number;status:string;periodEnd:string|null;autoRenew:boolean;hold:string|null;accessUntil:string|null}>(`SELECT s.id,u.email,e.name AS "examName",p.months,s.status,s.current_period_end::text AS "periodEnd",NOT s.cancel_at_period_end AS "autoRenew",s.access_hold AS hold,
   CASE WHEN n.revoked_at IS NULL AND n.ends_at>now() THEN n.ends_at::text END AS "accessUntil" FROM subscriptions s JOIN app_users a ON a.id=s.user_id JOIN auth_users u ON u.id=a.auth_id JOIN exams e ON e.id=s.exam_id JOIN plans p ON p.id=s.plan_id LEFT JOIN entitlements n ON n.id=s.entitlement_id

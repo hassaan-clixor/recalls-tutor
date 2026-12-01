@@ -6,11 +6,11 @@ import {syncSubscription} from './billing';
 export const MAX_PAUSE_MONTHS=2,PAUSE_COOLDOWN_DAYS=365;
 export type PlanOption={planId:string;months:number;priceCents:number};
 export type PlanChanges={upgrades:PlanOption[];downgrades:PlanOption[];pending:{months:number;priceCents:number}|null;paused:{until:string;accessUntil:string}|null;canPause:boolean;pauseReason:string|null};
-type Row={id:string;exam_id:string;stripe_subscription_id:string;status:string;access_hold:string|null;cancel_at_period_end:boolean;plan_id:string;months:number;pending_plan_id:string|null;schedule_id:string|null;paused_until:string|null;paused_access_until:string|null;last_paused_at:string|null;period_end:string|null};
+type Row={bundle_id:string|null;id:string;exam_id:string;stripe_subscription_id:string;status:string;access_hold:string|null;cancel_at_period_end:boolean;plan_id:string;months:number;pending_plan_id:string|null;schedule_id:string|null;paused_until:string|null;paused_access_until:string|null;last_paused_at:string|null;period_end:string|null};
 function gatewayOrThrow(gateway:StripeGateway|null):StripeGateway {if(!gateway)throw new Error('Billing is not available right now.');return gateway;}
 async function own(db:Database,userId:string,subscriptionId:string):Promise<Row> {
  requireId(subscriptionId);
- const [row]=await db.query<Row>(`SELECT s.id,s.exam_id,s.stripe_subscription_id,s.status,s.access_hold,s.cancel_at_period_end,s.plan_id,p.months,s.pending_plan_id,s.schedule_id,s.paused_until::text,s.paused_access_until::text,s.last_paused_at::text,s.current_period_end::text AS period_end
+ const [row]=await db.query<Row>(`SELECT p.bundle_id,s.id,s.exam_id,s.stripe_subscription_id,s.status,s.access_hold,s.cancel_at_period_end,s.plan_id,p.months,s.pending_plan_id,s.schedule_id,s.paused_until::text,s.paused_access_until::text,s.last_paused_at::text,s.current_period_end::text AS period_end
   FROM subscriptions s JOIN plans p ON p.id=s.plan_id WHERE s.id=$1 AND s.user_id=$2`,[subscriptionId,userId]);
  if(!row)throw new Error('Plan not found.');
  return row;
@@ -22,7 +22,7 @@ async function audit(db:Database,userId:string,entityId:string,action:string,aft
 }
 export async function planChangeOptions(db:Database,userId:string,subscriptionId:string):Promise<PlanChanges> {
  const sub=await own(db,userId,subscriptionId);
- const plans=await db.query<{id:string;months:number;price_cents:number}>('SELECT id,months,price_cents FROM plans WHERE exam_id=$1 AND kind=\'subscription\' AND active AND stripe_price_id IS NOT NULL AND id<>$2 ORDER BY months',[sub.exam_id,sub.plan_id]);
+ const plans=await db.query<{id:string;months:number;price_cents:number}>('SELECT id,months,price_cents FROM plans WHERE exam_id=$1 AND kind=\'subscription\' AND bundle_id IS NOT DISTINCT FROM $3 AND active AND stripe_price_id IS NOT NULL AND id<>$2 ORDER BY months',[sub.exam_id,sub.plan_id,sub.bundle_id]);
  const option=(p:{id:string;months:number;price_cents:number}):PlanOption=>({planId:p.id,months:p.months,priceCents:p.price_cents});
  const paused=isPaused(sub);
  const [pending]=sub.pending_plan_id?await db.query<{months:number;price_cents:number}>('SELECT months,price_cents FROM plans WHERE id=$1',[sub.pending_plan_id]):[];
@@ -34,7 +34,7 @@ export async function planChangeOptions(db:Database,userId:string,subscriptionId
 }
 async function targetPlan(db:Database,sub:Row,planId:string) {
  requireId(planId);
- const [plan]=await db.query<{id:string;months:number;stripe_price_id:string}>('SELECT id,months,stripe_price_id FROM plans WHERE id=$1 AND exam_id=$2 AND kind=\'subscription\' AND active AND stripe_price_id IS NOT NULL',[planId,sub.exam_id]);
+ const [plan]=await db.query<{id:string;months:number;stripe_price_id:string}>('SELECT id,months,stripe_price_id FROM plans WHERE id=$1 AND exam_id=$2 AND kind=\'subscription\' AND bundle_id IS NOT DISTINCT FROM $3 AND active AND stripe_price_id IS NOT NULL',[planId,sub.exam_id,sub.bundle_id]);
  if(!plan)throw new Error('That plan is not available.');
  return plan;
 }

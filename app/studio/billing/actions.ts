@@ -4,6 +4,7 @@ import {getCurrentActor} from '@/lib/auth/session';
 import {staffAccess} from '@/lib/auth/actor';
 import {getDatabase} from '@/lib/db/client';
 import {stripeGateway} from '@/lib/integrations/stripe';
+import {createBundle} from '@/lib/services/bundles';
 import {reconcileBilling,refundSubscription,resolveBillingAlert,retryWebhookEvent,setPlanPrice,syncPlansToStripe} from '@/lib/services/billing';
 import {createCoupon,deactivateCoupon,syncCouponsToStripe} from '@/lib/services/coupons';
 import {saveOfferSettings} from '@/lib/services/lifecycle';
@@ -16,7 +17,7 @@ export async function savePrice(_:BillingResult,form:FormData):Promise<BillingRe
  try {
   const raw=field(form,'price').trim(),cents=raw===''?null:Math.round(Number(raw)*100);
   if(cents!==null&&!Number.isFinite(cents))throw new Error('Enter the price in US dollars, e.g. 89 or 89.99.');
-  const result=await setPlanPrice(getDatabase(),stripeGateway(),await actorId(),{examId:field(form,'examId'),months:Number(field(form,'months')),priceCents:cents,kind:field(form,'kind')==='pass'?'pass':'subscription'});
+  const result=await setPlanPrice(getDatabase(),stripeGateway(),await actorId(),{examId:field(form,'examId'),months:Number(field(form,'months')),priceCents:cents,kind:field(form,'kind')==='pass'?'pass':'subscription',bundleId:field(form,'bundleId')||null});
   refresh();return {success:cents===null?'Plan withdrawn from sale.':result.synced?'Price saved and created in Stripe.':'Price saved. It is not in Stripe yet; use “Sync to Stripe” once Stripe is connected.'};
  }catch(error){return failure(error);}
 }
@@ -62,5 +63,12 @@ export async function saveOffers(_:BillingResult,form:FormData):Promise<BillingR
   const pct=(k:string)=>{const v=field(form,k).trim();return v===''?null:Number(v);};
   await saveOfferSettings(getDatabase(),await actorId(),{winBackPercent:pct('winBackPercent'),winBackValidDays:Number(field(form,'winBackValidDays')),trialOfferPercent:pct('trialOfferPercent'),referralPercent:pct('referralPercent')});
   revalidatePath('/studio/billing/coupons');return {success:'Offers saved.'};
+ }catch(error){return failure(error);}
+}
+
+export async function addBundle(_:BillingResult,form:FormData):Promise<BillingResult> {
+ try {
+  await createBundle(getDatabase(),await actorId(),{name:field(form,'name'),examIds:form.getAll('examIds').filter((v):v is string=>typeof v==='string')});
+  refresh();return {success:'Bundle created. Set its prices below.'};
  }catch(error){return failure(error);}
 }
