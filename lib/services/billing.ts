@@ -1,5 +1,5 @@
 import type {Database} from '../db/client';
-import type {StripeGateway,StripeSubscription} from '../integrations/stripe';
+import type {StripeCheckoutSession,StripeGateway,StripeSubscription} from '../integrations/stripe';
 import {requireId} from './studio';
 import {usableCoupon} from './coupons';
 import {convertReferral} from './referrals';
@@ -18,18 +18,18 @@ async function audit(db:Database,actorId:string,entityId:string,action:string,af
 function requireGateway(gateway:StripeGateway|null):StripeGateway {if(!gateway)throw new Error('Stripe is not configured. Add STRIPE_SECRET_KEY to enable billing.');return gateway;}
 
 // ---- BILL-1: plans and prices ----
-export async function setPlanPrice(db:Database,gateway:StripeGateway|null,actorId:string,input:{examId:string;months:number;priceCents:number|null}) {
- requireId(input.examId);
+export async function setPlanPrice(db:Database,gateway:StripeGateway|null,actorId:string,input:{examId:string;months:number;priceCents:number|null;kind?:'subscription'|'pass'}) {
+ requireId(input.examId);const kind=input.kind==='pass'?'pass':'subscription';
  if(!MONTHS.includes(input.months))throw new Error('Plans are 1, 3, 6 or 12 months.');
  if(input.priceCents!==null&&(!Number.isInteger(input.priceCents)||input.priceCents<100||input.priceCents>1000000))throw new Error('Enter a price between $1 and $10,000.');
  const change=await db.transaction(async tx=>{
   await requireSuperAdmin(tx,actorId);
   if(!(await tx.query('SELECT 1 FROM exams WHERE id=$1',[input.examId])).length)throw new Error('Exam not found.');
-  const [old]=await tx.query<{id:string;stripe_price_id:string|null;price_cents:number}>('UPDATE plans SET active=false WHERE exam_id=$1 AND months=$2 AND active RETURNING id,stripe_price_id,price_cents',[input.examId,input.months]);
+  const [old]=await tx.query<{id:string;stripe_price_id:string|null;price_cents:number}>('UPDATE plans SET active=false WHERE exam_id=$1 AND months=$2 AND kind=$3 AND active RETURNING id,stripe_price_id,price_cents',[input.examId,input.months,kind]);
   let planId:string|null=null;
   // A new row (and later a new Stripe Price) per change: existing subscribers keep the price they signed up on.
-  if(input.priceCents!==null)planId=(await tx.query<{id:string}>('INSERT INTO plans(exam_id,months,price_cents,active) VALUES($1,$2,$3,true) RETURNING id',[input.examId,input.months,input.priceCents]))[0].id;
-  await audit(tx,actorId,planId??old?.id??input.examId,input.priceCents===null?'plan.withdrawn':'plan.price_set',{examId:input.examId,months:input.months,priceCents:input.priceCents,previousCents:old?.price_cents??null});
+  if(input.priceCents!==null)planId=(await tx.query<{id:string}>('INSERT INTO plans(exam_id,months,price_cents,active,kind) VALUES($1,$2,$3,true,$4) RETURNING id',[input.examId,input.months,input.priceCents,kind]))[0].id;
+  await audit(tx,actorId,planId??old?.id??input.examId,input.priceCents===null?'plan.withdrawn':'plan.price_set',{examId:input.examId,months:input.months,kind,priceCents:input.priceCents,previousCents:old?.price_cents??null});
   return {planId,oldPriceId:old?.stripe_price_id??null};
  });
  if(!gateway)return {synced:false};
@@ -37,11 +37,11 @@ export async function setPlanPrice(db:Database,gateway:StripeGateway|null,actorI
  return {synced:change.planId?await pushPlanToStripe(db,gateway,change.planId).then(()=>true,()=>false):true};
 }
 async function pushPlanToStripe(db:Database,gateway:StripeGateway,planId:string) {
- const [plan]=await db.query<{id:string;exam_id:string;months:number;price_cents:number;stripe_price_id:string|null;product:string|null;name:string}>('SELECT p.id,p.exam_id,p.months,p.price_cents,p.stripe_price_id,e.stripe_product_id AS product,e.name FROM plans p JOIN exams e ON e.id=p.exam_id WHERE p.id=$1',[planId]);
+ const [plan]=await db.query<{id:string;exam_id:string;months:number;price_cents:number;stripe_price_id:string|null;product:string|null;name:string;kind:string}>('SELECT p.id,p.exam_id,p.months,p.price_cents,p.stripe_price_id,p.kind,e.stripe_product_id AS product,e.name FROM plans p JOIN exams e ON e.id=p.exam_id WHERE p.id=$1',[planId]);
  if(!plan||plan.stripe_price_id)return;
  let product=plan.product;
  if(!product){product=(await gateway.createProduct({name:`${plan.name} recall question bank`,examId:plan.exam_id})).id;await db.query('UPDATE exams SET stripe_product_id=$2 WHERE id=$1 AND stripe_product_id IS NULL',[plan.exam_id,product]);}
- const price=await gateway.createPrice({product,unitAmount:plan.price_cents,months:plan.months,planId:plan.id});
+ const price=await gateway.createPrice({product,unitAmount:plan.price_cents,months:plan.months,planId:plan.id,oneTime:plan.kind==='pass'});
  await db.query('UPDATE plans SET stripe_price_id=$2 WHERE id=$1',[plan.id,price.id]);
 }
 export async function syncPlansToStripe(db:Database,gateway:StripeGateway|null,actorId:string) {
@@ -57,7 +57,7 @@ export async function startCheckout(db:Database,gateway:StripeGateway|null,userI
  const [user]=await db.query<{email:string;name:string;verified:boolean;status:string}>('SELECT u.email,u.name,u.email_verified AS verified,a.status FROM app_users a JOIN auth_users u ON u.id=a.auth_id WHERE a.id=$1',[userId]);
  if(!user||user.status!=='active')throw new Error('This account cannot make purchases.');
  if(!user.verified)throw new Error('Verify your email address before buying a plan.');// AUTH-1
- const [plan]=await db.query<{exam_id:string;stripe_price_id:string|null}>('SELECT exam_id,stripe_price_id FROM plans WHERE id=$1 AND active',[input.planId]);
+ const [plan]=await db.query<{exam_id:string;stripe_price_id:string|null;kind:string;months:number}>('SELECT exam_id,stripe_price_id,kind,months FROM plans WHERE id=$1 AND active',[input.planId]);
  if(!plan?.stripe_price_id)throw new Error('This plan is not available to buy yet.');
  if((await db.query(`SELECT 1 FROM subscriptions WHERE user_id=$1 AND exam_id=$2 AND status IN ('active','trialing','past_due') AND access_hold IS NULL`,[userId,plan.exam_id])).length)throw new Error('You already have a plan for this exam. Manage it in My plans.');
  // BILL-6: a code from our site or an emailed link is checked here; Stripe checks it again at payment.
@@ -67,8 +67,8 @@ export async function startCheckout(db:Database,gateway:StripeGateway|null,userI
  let [customer]=await db.query<{id:string}>('SELECT stripe_customer_id AS id FROM billing_customers WHERE user_id=$1',[userId]);
  if(!customer){const created=await stripe.createCustomer({email:user.email,name:user.name,userId});await db.query('INSERT INTO billing_customers(user_id,stripe_customer_id) VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING',[userId,created.id]);[customer]=await db.query<{id:string}>('SELECT stripe_customer_id AS id FROM billing_customers WHERE user_id=$1',[userId]);}
  const checkoutInput={customer:customer.id,price:plan.stripe_price_id,userId,planId:input.planId,promotionCode:coupon?.promotionCode??null,sittingId:sitting?.id??null,
-  successUrl:`${input.siteUrl}/billing/confirm?session_id={CHECKOUT_SESSION_ID}`,cancelUrl:`${input.siteUrl}${input.cancelPath}`,
-  submitMessage:`Plans renew automatically until you turn auto-renew off in My plans. Refund policy: ${input.siteUrl}/refund-policy`};// BILL-5: refund policy shown at checkout
+  successUrl:`${input.siteUrl}/billing/confirm?session_id={CHECKOUT_SESSION_ID}`,cancelUrl:`${input.siteUrl}${input.cancelPath}`,mode:plan.kind==='pass'?'payment' as const:'subscription' as const,
+  submitMessage:plan.kind==='pass'?`One-time pass: ${plan.months} months of access, paid once. It does not renew. Refund policy: ${input.siteUrl}/refund-policy`:`Plans renew automatically until you turn auto-renew off in My plans. Refund policy: ${input.siteUrl}/refund-policy`};// BILL-5: refund policy shown at checkout
  // Persist the idempotency key and exact request before contacting Stripe. A retry after a lost
  // response uses the same key and parameters rather than creating another payable session.
  for(let attempt=0;attempt<2;attempt++){
@@ -83,6 +83,11 @@ export async function startCheckout(db:Database,gateway:StripeGateway|null,userI
     if(session.customer!==customer.id||session.clientReferenceId!==userId)throw new Error('Your checkout could not be verified. Contact support.');
     if(session.status==='expired'){await tx.query('DELETE FROM checkout_reservations WHERE user_id=$1 AND exam_id=$2',[userId,plan.exam_id]);return null;}
     if(session.status==='complete'){
+     // A pass has no subscription: once the payment is recorded the next purchase may start.
+     if(!session.subscription){
+      if((await tx.query('SELECT 1 FROM pass_purchases WHERE stripe_session_id=$1',[session.id])).length){await tx.query('DELETE FROM checkout_reservations WHERE user_id=$1 AND exam_id=$2',[userId,plan.exam_id]);return null;}
+      throw new Error('Your checkout is complete and is being processed. Check My plans shortly.');
+     }
      // Only permit a new purchase once both Stripe and our webhook mirror agree that the
      // original subscription is canceled. A completed but unsynchronized checkout may still charge.
      if(session.subscription){
@@ -116,7 +121,10 @@ export async function checkoutStatus(db:Database,gateway:StripeGateway|null,user
  if(!/^cs_[A-Za-z0-9_]+$/.test(sessionId))return 'not_found';
  const session=await requireGateway(gateway).retrieveCheckoutSession(sessionId).catch(()=>null);
  if(!session||session.clientReferenceId!==userId)return 'not_found';
- if(!session.subscription)return 'pending';
+ if(!session.subscription){
+  const [pass]=await db.query(`SELECT 1 FROM pass_purchases p JOIN entitlements n ON n.id=p.entitlement_id WHERE p.stripe_session_id=$1 AND p.user_id=$2 AND n.revoked_at IS NULL AND n.ends_at>now()`,[session.id,userId]);
+  return pass?'active':'pending';
+ }
  const [row]=await db.query(`SELECT 1 FROM subscriptions s JOIN entitlements n ON n.id=s.entitlement_id WHERE s.stripe_subscription_id=$1 AND s.user_id=$2 AND n.revoked_at IS NULL AND n.ends_at>now()`,[session.subscription,userId]);
  return row?'active':'pending';
 }
@@ -199,13 +207,41 @@ async function recordAdjustment(db:Database,a:{id:string;kind:'refund'|'dispute'
  await db.query(`INSERT INTO billing_adjustments(id,kind,stripe_charge_id,payment_id,amount_cents,status) VALUES($1,$2,$3,(SELECT id FROM billing_payments WHERE stripe_charge_id=$3 LIMIT 1),$4,$5)
   ON CONFLICT(id) DO UPDATE SET amount_cents=EXCLUDED.amount_cents,status=EXCLUDED.status,payment_id=COALESCE(billing_adjustments.payment_id,EXCLUDED.payment_id),updated_at=now()`,[a.id,a.kind,a.charge,a.amount,a.status]);
 }
+// PRD 7.2: a one-time pass pays once and grants access for its length. Idempotent on the checkout session.
+async function grantPass(db:Database,gateway:StripeGateway,session:StripeCheckoutSession) {
+ if(session.paymentStatus!=='paid')return;
+ const userId=session.clientReferenceId,planId=session.metadata.plan_id;
+ if(!userId||!/^[0-9a-f-]{36}$/i.test(userId)||!planId||!/^[0-9a-f-]{36}$/i.test(planId))throw new Error('Pass payment cannot be matched to an account.');
+ const [plan]=await db.query<{id:string;exam_id:string;months:number}>(`SELECT id,exam_id,months FROM plans WHERE id=$1 AND kind='pass'`,[planId]);
+ if(!plan)throw new Error('Pass payment uses a plan that is not a pass.');
+ if(!(await db.query('SELECT 1 FROM app_users WHERE id=$1',[userId])).length)throw new Error('Pass payment cannot be matched to an account.');
+ const charge=session.paymentIntent?await gateway.latestChargeOf(session.paymentIntent):null;
+ const amount=session.amountTotal??0,discount=session.discountCents??0;
+ const created=await db.transaction(async tx=>{
+  const [purchase]=await tx.query<{id:string}>('INSERT INTO pass_purchases(user_id,exam_id,plan_id,stripe_session_id,stripe_payment_intent,stripe_charge_id,amount_cents) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(stripe_session_id) DO NOTHING RETURNING id',[userId,plan.exam_id,plan.id,session.id,session.paymentIntent??null,charge,amount]);
+  if(!purchase)return false;
+  // A pass bought while another is running starts when that one ends, so time is never lost.
+  const [{starts}]=await tx.query<{starts:string}>(`SELECT GREATEST(now(),COALESCE(max(ends_at) FILTER (WHERE revoked_at IS NULL),now())) AS starts FROM entitlements WHERE user_id=$1 AND exam_id=$2 AND source='subscription' AND subscription_id IS NULL`,[userId,plan.exam_id]);
+  const [{id:entitlement}]=await tx.query<{id:string}>(`INSERT INTO entitlements(user_id,exam_id,source,starts_at,ends_at) VALUES($1,$2,'subscription',now(),$3::timestamptz+make_interval(months=>$4)) RETURNING id`,[userId,plan.exam_id,starts,plan.months]);
+  await tx.query('UPDATE pass_purchases SET entitlement_id=$2 WHERE id=$1',[purchase.id,entitlement]);
+  await tx.query(`INSERT INTO billing_payments(stripe_invoice_id,stripe_charge_id,user_id,exam_id,plan_id,kind,amount_cents,discount_cents,currency,paid_at) VALUES($1,$2,$3,$4,$5,'new',$6,$7,'usd',now()) ON CONFLICT(stripe_invoice_id) DO NOTHING`,[`pass:${session.id}`,charge,userId,plan.exam_id,plan.id,amount,discount]);
+  await audit(tx,userId,purchase.id,'pass.purchased',{planId:plan.id,months:plan.months,amountCents:amount});
+  return true;
+ });
+ if(created&&amount>0)await convertReferral(db,gateway,userId).catch(e=>console.error('Referral conversion failed',e));
+}
+async function revokePass(db:Database,chargeId:string,reason:'refunded'|'disputed'):Promise<boolean> {
+ const rows=await db.query<{id:string;user_id:string;entitlement_id:string|null}>('UPDATE pass_purchases SET refunded=true WHERE stripe_charge_id=$1 RETURNING id,user_id,entitlement_id',[chargeId]);
+ for(const r of rows){if(r.entitlement_id)await db.query('UPDATE entitlements SET revoked_at=COALESCE(revoked_at,now()) WHERE id=$1',[r.entitlement_id]);await audit(db,r.user_id,r.id,`pass.${reason}`,{chargeId});}
+ return rows.length>0;
+}
 export type StripeEvent={id:string;type:string;objectId:string|null};
 export async function processStripeEvent(db:Database,gateway:StripeGateway,event:StripeEvent) {
  const id=event.objectId;
  switch(event.type) {
   case 'checkout.session.completed': {
    const session=await gateway.retrieveCheckoutSession(id!);
-   if(!session.subscription)return;
+   if(!session.subscription){if(session.mode==='payment')await grantPass(db,gateway,session);return;}
    const user=session.clientReferenceId&&/^[0-9a-f-]{36}$/i.test(session.clientReferenceId)?session.clientReferenceId:undefined;
    if(user&&session.customer)await db.query('INSERT INTO billing_customers(user_id,stripe_customer_id) SELECT $1,$2 WHERE EXISTS(SELECT 1 FROM app_users WHERE id=$1) ON CONFLICT DO NOTHING',[user,session.customer]);
    await syncSubscription(db,gateway,session.subscription,user);return;
@@ -221,6 +257,7 @@ export async function processStripeEvent(db:Database,gateway:StripeGateway,event
   case 'charge.refunded': {
    const charge=await gateway.retrieveCharge(id!);
    await recordAdjustment(db,{id:`refund:${charge.id}`,kind:'refund',charge:charge.id,amount:charge.amountRefunded,status:charge.refunded?'full':'partial'});
+   if(!charge.invoice){if(charge.refunded)await revokePass(db,charge.id,'refunded');return;}
    // Partial refunds (goodwill credits) leave access unchanged; a full refund ends it.
    if(!charge.refunded||!charge.invoice)return;
    const subscription=await gateway.retrieveInvoiceSubscription(charge.invoice);
@@ -232,7 +269,10 @@ export async function processStripeEvent(db:Database,gateway:StripeGateway,event
    const charge=await gateway.retrieveCharge(dispute.charge);
    const subscription=charge.invoice?await gateway.retrieveInvoiceSubscription(charge.invoice):null;
    if(subscription)await applyHold(db,gateway,subscription,'disputed',{disputeId:id,chargeId:charge.id});
-   else await db.query(`INSERT INTO billing_alerts(kind,details) VALUES('dispute',$1::jsonb)`,[JSON.stringify({disputeId:id,chargeId:charge.id,note:'Charge is not linked to a subscription'})]);
+   else {
+    const revoked=await revokePass(db,charge.id,'disputed');
+    await db.query(`INSERT INTO billing_alerts(kind,details) VALUES('dispute',$1::jsonb)`,[JSON.stringify({disputeId:id,chargeId:charge.id,note:revoked?'A one-time pass was paid with this charge; its access was removed.':'Charge is not linked to a subscription'})]);
+   }
    return;
   }
   case 'charge.dispute.closed': {
@@ -331,7 +371,7 @@ export async function reconcileBilling(db:Database,gateway:StripeGateway,actorId
 export async function getBillingAdmin(db:Database,actorId:string,search:string) {
  await requireSuperAdmin(db,actorId);
  const exams=await db.query<{id:string;name:string;product:string|null}>('SELECT id,name,stripe_product_id AS product FROM exams ORDER BY name');
- const plans=await db.query<{id:string;examId:string;months:number;priceCents:number;active:boolean;stripePriceId:string|null;createdAt:string;subscribers:number}>(`SELECT p.id,p.exam_id AS "examId",p.months,p.price_cents AS "priceCents",p.active,p.stripe_price_id AS "stripePriceId",p.created_at::text AS "createdAt",(SELECT count(*)::int FROM subscriptions s WHERE s.plan_id=p.id AND s.status IN ('active','trialing','past_due')) AS subscribers FROM plans p ORDER BY p.months,p.created_at DESC`);
+ const plans=await db.query<{id:string;examId:string;months:number;kind:string;priceCents:number;active:boolean;stripePriceId:string|null;createdAt:string;subscribers:number}>(`SELECT p.id,p.exam_id AS "examId",p.months,p.kind,p.price_cents AS "priceCents",p.active,p.stripe_price_id AS "stripePriceId",p.created_at::text AS "createdAt",(SELECT count(*)::int FROM subscriptions s WHERE s.plan_id=p.id AND s.status IN ('active','trialing','past_due')) AS subscribers FROM plans p ORDER BY p.months,p.created_at DESC`);
  const q=search.trim().toLowerCase();
  const subscriptions=await db.query<{id:string;email:string;examName:string;months:number;status:string;periodEnd:string|null;autoRenew:boolean;hold:string|null;accessUntil:string|null}>(`SELECT s.id,u.email,e.name AS "examName",p.months,s.status,s.current_period_end::text AS "periodEnd",NOT s.cancel_at_period_end AS "autoRenew",s.access_hold AS hold,
   CASE WHEN n.revoked_at IS NULL AND n.ends_at>now() THEN n.ends_at::text END AS "accessUntil" FROM subscriptions s JOIN app_users a ON a.id=s.user_id JOIN auth_users u ON u.id=a.auth_id JOIN exams e ON e.id=s.exam_id JOIN plans p ON p.id=s.plan_id LEFT JOIN entitlements n ON n.id=s.entitlement_id
@@ -339,4 +379,11 @@ export async function getBillingAdmin(db:Database,actorId:string,search:string) 
  const alerts=await db.query<{id:string;kind:string;details:Record<string,unknown>;createdAt:string;email:string|null}>(`SELECT b.id,b.kind,b.details,b.created_at::text AS "createdAt",u.email FROM billing_alerts b LEFT JOIN subscriptions s ON s.id=b.subscription_id LEFT JOIN app_users a ON a.id=s.user_id LEFT JOIN auth_users u ON u.id=a.auth_id WHERE b.resolved_at IS NULL ORDER BY b.created_at DESC LIMIT 50`);
  const failedEvents=await db.query<{id:string;type:string;error:string|null;attempts:number;receivedAt:string}>(`SELECT id,type,error,attempts,received_at::text AS "receivedAt" FROM webhook_events WHERE processed_at IS NULL ORDER BY received_at DESC LIMIT 50`);
  return {exams,plans,subscriptions,alerts,failedEvents};
+}
+
+// One-time passes a student has bought: access to a date, no renewal.
+export type MyPass={id:string;examName:string;months:number;amountCents:number;accessUntil:string|null;refunded:boolean};
+export async function listMyPasses(db:Database,userId:string):Promise<MyPass[]> {
+ return db.query<MyPass>(`SELECT p.id,e.name AS "examName",pl.months,p.amount_cents AS "amountCents",p.refunded,CASE WHEN n.revoked_at IS NULL AND n.ends_at>now() THEN n.ends_at::text END AS "accessUntil"
+  FROM pass_purchases p JOIN exams e ON e.id=p.exam_id JOIN plans pl ON pl.id=p.plan_id LEFT JOIN entitlements n ON n.id=p.entitlement_id WHERE p.user_id=$1 ORDER BY p.created_at DESC`,[userId]);
 }

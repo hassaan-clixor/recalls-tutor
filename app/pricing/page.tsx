@@ -19,7 +19,7 @@ export default async function PricingPage() {
     </div></section>
     {pages.map(p => <section key={p.id} className="hb-sec wrap split" id={p.seoSlug} aria-labelledby={`plans-${p.id}`}>
       <div className="title"><h2 id={`plans-${p.id}`}>{p.name}</h2><p>{p.description}</p><p><Link className="hb-link" href={examPath(p.familySlug, p.seoSlug)}>About {p.name}<ArrowRight /></Link></p></div>
-      <div className="body"><PlanSelector plans={p.plans} examName={p.name} trial={p.trial} checkoutEnabled={Boolean(process.env.STRIPE_SECRET_KEY)} returnPath={`/pricing#${p.seoSlug}`} /></div></section>)}
+      <div className="body"><PlanSelector plans={p.plans} passes={p.passes} examName={p.name} trial={p.trial} checkoutEnabled={Boolean(process.env.STRIPE_SECRET_KEY)} returnPath={`/pricing#${p.seoSlug}`} /></div></section>)}
     <section className="hb-sec wrap split" aria-labelledby="renew-title"><div className="title"><h2 id="renew-title">How plans work</h2></div>
       <ul className="trust-grid body"><li><strong>Renews until you stop it</strong>Plans renew automatically. Turn auto-renew off in My plans at any time and keep access to the end of the period.</li>
         <li><strong>If a payment fails</strong>You keep access for 7 days while the payment is retried.</li>

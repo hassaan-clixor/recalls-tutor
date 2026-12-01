@@ -16,7 +16,7 @@ export async function savePrice(_:BillingResult,form:FormData):Promise<BillingRe
  try {
   const raw=field(form,'price').trim(),cents=raw===''?null:Math.round(Number(raw)*100);
   if(cents!==null&&!Number.isFinite(cents))throw new Error('Enter the price in US dollars, e.g. 89 or 89.99.');
-  const result=await setPlanPrice(getDatabase(),stripeGateway(),await actorId(),{examId:field(form,'examId'),months:Number(field(form,'months')),priceCents:cents});
+  const result=await setPlanPrice(getDatabase(),stripeGateway(),await actorId(),{examId:field(form,'examId'),months:Number(field(form,'months')),priceCents:cents,kind:field(form,'kind')==='pass'?'pass':'subscription'});
   refresh();return {success:cents===null?'Plan withdrawn from sale.':result.synced?'Price saved and created in Stripe.':'Price saved. It is not in Stripe yet; use “Sync to Stripe” once Stripe is connected.'};
  }catch(error){return failure(error);}
 }

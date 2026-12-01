@@ -22,7 +22,7 @@ async function audit(db:Database,userId:string,entityId:string,action:string,aft
 }
 export async function planChangeOptions(db:Database,userId:string,subscriptionId:string):Promise<PlanChanges> {
  const sub=await own(db,userId,subscriptionId);
- const plans=await db.query<{id:string;months:number;price_cents:number}>('SELECT id,months,price_cents FROM plans WHERE exam_id=$1 AND active AND stripe_price_id IS NOT NULL AND id<>$2 ORDER BY months',[sub.exam_id,sub.plan_id]);
+ const plans=await db.query<{id:string;months:number;price_cents:number}>('SELECT id,months,price_cents FROM plans WHERE exam_id=$1 AND kind=\'subscription\' AND active AND stripe_price_id IS NOT NULL AND id<>$2 ORDER BY months',[sub.exam_id,sub.plan_id]);
  const option=(p:{id:string;months:number;price_cents:number}):PlanOption=>({planId:p.id,months:p.months,priceCents:p.price_cents});
  const paused=isPaused(sub);
  const [pending]=sub.pending_plan_id?await db.query<{months:number;price_cents:number}>('SELECT months,price_cents FROM plans WHERE id=$1',[sub.pending_plan_id]):[];
@@ -34,7 +34,7 @@ export async function planChangeOptions(db:Database,userId:string,subscriptionId
 }
 async function targetPlan(db:Database,sub:Row,planId:string) {
  requireId(planId);
- const [plan]=await db.query<{id:string;months:number;stripe_price_id:string}>('SELECT id,months,stripe_price_id FROM plans WHERE id=$1 AND exam_id=$2 AND active AND stripe_price_id IS NOT NULL',[planId,sub.exam_id]);
+ const [plan]=await db.query<{id:string;months:number;stripe_price_id:string}>('SELECT id,months,stripe_price_id FROM plans WHERE id=$1 AND exam_id=$2 AND kind=\'subscription\' AND active AND stripe_price_id IS NOT NULL',[planId,sub.exam_id]);
  if(!plan)throw new Error('That plan is not available.');
  return plan;
 }

@@ -7,16 +7,17 @@ function Notice({state}:{state:Result}){return <>{state.error&&<p className="stu
 function useRefresh(state:Result){const router=useRouter();useEffect(()=>{if(state.success)router.refresh();},[state,router]);}
 const usd=(cents:number)=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(cents/100);
 const when=(v:string)=>new Date(v).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'});
-type Plan={id:string;examId:string;months:number;priceCents:number;active:boolean;stripePriceId:string|null;createdAt:string;subscribers:number};
-function PriceRow({examId,months,current}:{examId:string;months:number;current:Plan|undefined}){
+type Plan={id:string;examId:string;months:number;kind?:string;priceCents:number;active:boolean;stripePriceId:string|null;createdAt:string;subscribers:number};
+function PriceRow({examId,months,current,kind='subscription'}:{examId:string;months:number;current:Plan|undefined;kind?:'subscription'|'pass'}){
  const[state,action,pending]=useActionState(savePrice,{});useRefresh(state);
- return <form action={action} className="billing-price"><input type="hidden" name="examId" value={examId}/><input type="hidden" name="months" value={months}/>
-  <label className="studio-field">{months===1?'1 month · optional':`${months} months`}{months===6?' · highlighted as best value':''}<span className="billing-money">$<input name="price" inputMode="decimal" defaultValue={current?(current.priceCents/100).toFixed(2):''} placeholder="Not on sale"/></span>
+ return <form action={action} className="billing-price"><input type="hidden" name="examId" value={examId}/><input type="hidden" name="months" value={months}/><input type="hidden" name="kind" value={kind}/>
+  <label className="studio-field">{kind==='pass'?`${months}-month pass · pays once, no renewal`:months===1?'1 month · optional':`${months} months`}{months===6?' · highlighted as best value':''}<span className="billing-money">$<input name="price" inputMode="decimal" defaultValue={current?(current.priceCents/100).toFixed(2):''} placeholder="Not on sale"/></span>
    <span className="studio-help">{current?`${usd(Math.round(current.priceCents/months))}/month · ${current.stripePriceId?'in Stripe':'not in Stripe yet'} · ${current.subscribers} active subscriber${current.subscribers===1?'':'s'}`:'Leave blank to keep this duration off sale.'}</span></label>
   <button className="studio-button studio-button-secondary" disabled={pending}>{pending?'Saving…':'Save'}</button><Notice state={state}/></form>;
 }
 export function PlansEditor({exams,plans}:{exams:{id:string;name:string}[];plans:Plan[]}){
- return <>{exams.map(e=><div key={e.id} className="billing-exam"><h3>{e.name}</h3>{[1,3,6,12].map(m=><PriceRow key={m} examId={e.id} months={m} current={plans.find(p=>p.examId===e.id&&p.months===m&&p.active)}/>)}
+ return <>{exams.map(e=><div key={e.id} className="billing-exam"><h3>{e.name}</h3>{[1,3,6,12].map(m=><PriceRow key={m} examId={e.id} months={m} current={plans.find(p=>p.examId===e.id&&p.months===m&&p.active&&(p.kind??'subscription')==='subscription')}/>)}
+  <details className="studio-history"><summary>One-time passes (optional)</summary>{[3,6,12].map(m=><PriceRow key={`pass${m}`} kind="pass" examId={e.id} months={m} current={plans.find(p=>p.examId===e.id&&p.months===m&&p.active&&p.kind==='pass')}/>)}</details>
   {plans.some(p=>p.examId===e.id&&!p.active)&&<details className="studio-history"><summary>Earlier prices</summary><ol>{plans.filter(p=>p.examId===e.id&&!p.active).map(p=><li key={p.id}><strong>{p.months} months · {usd(p.priceCents)}</strong><time>set {when(p.createdAt)} · {p.subscribers} still subscribed</time></li>)}</ol></details>}</div>)}
   <p className="studio-help">Changing a price creates a new Stripe Price. Existing subscribers keep the price they signed up on.</p></>;
 }

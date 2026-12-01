@@ -11,7 +11,7 @@ export async function getExamBySlug(slug: string, db: Database = getDatabase()):
  const [exam] = await db.query<ExamSummary>(summarySql+' WHERE e.slug=$1',[slug]);
  if (!exam) return null;
  const sittings = await db.query<ExamDetail['sittings'][number]>('SELECT id,label,slug,year FROM sittings WHERE exam_id=$1 AND published=true ORDER BY year DESC,starts_on DESC NULLS LAST',[exam.id]);
- const plans = await db.query<ExamDetail['plans'][number]>('SELECT id,months,price_cents AS "priceCents" FROM plans WHERE exam_id=$1 AND active=true ORDER BY months',[exam.id]);
+ const plans = await db.query<ExamDetail['plans'][number]>('SELECT id,months,price_cents AS "priceCents" FROM plans WHERE exam_id=$1 AND active=true AND kind=\'subscription\' ORDER BY months',[exam.id]);
  // The public page only learns whether a trial is offered, never which questions are in its pool.
  const [trial] = await db.query<{settings:{trial?:{enabled?:boolean;days?:number;questionLimit?:number}};pool:boolean}>(`SELECT e.settings,EXISTS(SELECT 1 FROM questions q JOIN question_sittings qs ON qs.question_id=q.id JOIN sittings s ON s.id=qs.sitting_id AND s.trial_pool WHERE q.exam_id=e.id AND q.status='published') AS pool FROM exams e WHERE e.id=$1`,[exam.id]);
  const offer = trial.settings?.trial?.enabled===true && trial.pool ? {days:trial.settings.trial.days??3,questionLimit:trial.settings.trial.questionLimit??50} : null;
