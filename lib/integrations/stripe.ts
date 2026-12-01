@@ -2,7 +2,7 @@ import {createHmac,timingSafeEqual} from 'node:crypto';
 // Thin adapter over the Stripe REST API (implementation plan section 2). Pinned API version so field
 // shapes never change underneath us; handlers read state back from Stripe rather than trusting payloads.
 export const STRIPE_API_VERSION='2024-06-20';
-export type StripeSubscription={id:string;status:string;customer:string;priceId:string|null;currentPeriodStart:number;currentPeriodEnd:number;cancelAtPeriodEnd:boolean;metadata:Record<string,string>};
+export type StripeSubscription={id:string;status:string;customer:string;priceId:string|null;itemId?:string|null;scheduleId?:string|null;trialEnd?:number|null;currentPeriodStart:number;currentPeriodEnd:number;cancelAtPeriodEnd:boolean;metadata:Record<string,string>};
 export type StripeCheckoutSession={id:string;url:string|null;status:string|null;subscription:string|null;customer:string|null;clientReferenceId:string|null;metadata:Record<string,string>};
 export type StripeInvoice={id:string;subscription:string|null;charge:string|null;customer:string|null;amountPaid:number;currency:string;billingReason:string|null;discountCents:number;promotionCode:string|null;coupon:string|null;paidAt:number|null;status:string};
 export type StripeDispute={id:string;charge:string;amount:number;status:string};
@@ -19,6 +19,11 @@ export interface StripeGateway {
  retrieveSubscription(id:string):Promise<StripeSubscription>;
  setCancelAtPeriodEnd(id:string,cancel:boolean):Promise<StripeSubscription>;
  cancelSubscription(id:string):Promise<void>;
+ // Plan changes. An upgrade is charged now with the unused time credited; a downgrade is scheduled for the renewal; a pause moves the next renewal date out.
+ changePlan(id:string,price:string):Promise<StripeSubscription>;
+ scheduleChange(id:string,price:string):Promise<string>;
+ releaseSchedule(scheduleId:string):Promise<void>;
+ setTrialEnd(id:string,trialEnd:number|'now'):Promise<StripeSubscription>;
  listSubscriptions(startingAfter?:string):Promise<{data:StripeSubscription[];hasMore:boolean}>;
  retrieveInvoiceSubscription(invoiceId:string):Promise<string|null>;
  latestPaidCharge(subscriptionId:string):Promise<string|null>;
@@ -42,8 +47,8 @@ export function formEncode(value:unknown,prefix='',out:string[]=[]) {
 type Raw=Record<string,unknown>;
 const str=(v:unknown)=>typeof v==='string'?v:v&&typeof v==='object'&&'id' in v?String((v as {id:string}).id):null;
 function subscription(raw:Raw):StripeSubscription {
- const items=(raw.items as {data?:{price?:{id?:string}}[]})?.data??[];
- return {id:String(raw.id),status:String(raw.status),customer:str(raw.customer)??'',priceId:items[0]?.price?.id??null,currentPeriodStart:Number(raw.current_period_start),currentPeriodEnd:Number(raw.current_period_end),cancelAtPeriodEnd:raw.cancel_at_period_end===true,metadata:(raw.metadata as Record<string,string>)??{}};
+ const items=(raw.items as {data?:{id?:string;price?:{id?:string}}[]})?.data??[];
+ return {id:String(raw.id),status:String(raw.status),customer:str(raw.customer)??'',priceId:items[0]?.price?.id??null,itemId:(items[0] as {id?:string})?.id??null,scheduleId:str(raw.schedule),trialEnd:typeof raw.trial_end==='number'?raw.trial_end:null,currentPeriodStart:Number(raw.current_period_start),currentPeriodEnd:Number(raw.current_period_end),cancelAtPeriodEnd:raw.cancel_at_period_end===true,metadata:(raw.metadata as Record<string,string>)??{}};
 }
 function session(raw:Raw):StripeCheckoutSession {
  return {id:String(raw.id),url:(raw.url as string)??null,status:(raw.status as string)??null,subscription:str(raw.subscription),customer:str(raw.customer),clientReferenceId:(raw.client_reference_id as string)??null,metadata:(raw.metadata as Record<string,string>)??{}};
@@ -83,6 +88,26 @@ export function stripeRestGateway(secretKey:string,fetcher:typeof fetch=fetch):S
   async retrieveSubscription(id) {return subscription(await call('GET',`/subscriptions/${encodeURIComponent(id)}`));},
   async setCancelAtPeriodEnd(id,cancel) {return subscription(await call('POST',`/subscriptions/${encodeURIComponent(id)}`,{cancel_at_period_end:cancel}));},
   async cancelSubscription(id) {await call('DELETE',`/subscriptions/${encodeURIComponent(id)}`);},
+  // Upgrade: switch the price now. The billing cycle restarts and the unused time on the old price is credited on the invoice.
+  async changePlan(id,price) {
+   const current=subscription(await call('GET',`/subscriptions/${encodeURIComponent(id)}`));
+   if(!current.itemId)throw new StripeError('Stripe returned an invalid response.',502);
+   return subscription(await call('POST',`/subscriptions/${encodeURIComponent(id)}`,{items:[{id:current.itemId,price}],proration_behavior:'always_invoice',billing_cycle_anchor:'now',payment_behavior:'error_if_incomplete',cancel_at_period_end:false},`change-${id}-${price}-${current.currentPeriodEnd}`));
+  },
+  // Downgrade: a schedule keeps the current price to the end of this period, then moves to the new price for one period and releases.
+  async scheduleChange(id,price) {
+   const current=subscription(await call('GET',`/subscriptions/${encodeURIComponent(id)}`));
+   if(!current.priceId)throw new StripeError('Stripe returned an invalid response.',502);
+   const schedule=current.scheduleId?{id:current.scheduleId}:await call('POST','/subscription_schedules',{from_subscription:id});
+   const scheduleId=requiredStripeId(schedule as Raw,'sub_sched');
+   await call('POST',`/subscription_schedules/${encodeURIComponent(scheduleId)}`,{end_behavior:'release',proration_behavior:'none',phases:[
+    {items:[{price:current.priceId,quantity:1}],start_date:current.currentPeriodStart,end_date:current.currentPeriodEnd},
+    {items:[{price,quantity:1}],iterations:1}]});
+   return scheduleId;
+  },
+  async releaseSchedule(scheduleId) {await call('POST',`/subscription_schedules/${encodeURIComponent(scheduleId)}/release`,{});},
+  // Pause and resume: a trial moves the next charge out (no charge during it); ending the trial now bills the renewal immediately.
+  async setTrialEnd(id,trialEnd) {return subscription(await call('POST',`/subscriptions/${encodeURIComponent(id)}`,{trial_end:trialEnd,proration_behavior:'none'}));},
   async listSubscriptions(startingAfter) {const raw=await call('GET','/subscriptions',{status:'all',limit:100,...(startingAfter?{starting_after:startingAfter}:{})});return {data:((raw.data as Raw[])??[]).map(subscription),hasMore:raw.has_more===true};},
   async retrieveInvoiceSubscription(id) {return str((await call('GET',`/invoices/${encodeURIComponent(id)}`)).subscription);},
   async latestPaidCharge(subscriptionId) {const raw=await call('GET','/invoices',{subscription:subscriptionId,status:'paid',limit:1});return str(((raw.data as Raw[])??[])[0]?.charge);},

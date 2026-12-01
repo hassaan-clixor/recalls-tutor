@@ -17,6 +17,21 @@ export class FakeStripe implements StripeGateway {
  async retrieveSubscription(id:string){const s=this.subs.get(id);if(!s)throw new Error('no subscription');return {...s};}
  async setCancelAtPeriodEnd(id:string,cancel:boolean){this.subs.get(id)!.cancelAtPeriodEnd=cancel;return {...this.subs.get(id)!};}
  async cancelSubscription(id:string){this.subs.get(id)!.status='canceled';}
+ scheduled=new Map<string,string>();
+ months(price:string){return this.prices.get(price)!.months;}
+ async changePlan(id:string,price:string){const sub=this.subs.get(id)!,old=this.prices.get(sub.priceId!)!,next=this.prices.get(price)!;if(this.failUpgrade)throw new Error('card declined');
+  const total=sub.currentPeriodEnd-sub.currentPeriodStart,left=Math.max(sub.currentPeriodEnd-Math.floor(Date.now()/1000),0),credit=Math.round(old.amount*left/total);
+  const start=Math.floor(Date.now()/1000);sub.priceId=price;sub.currentPeriodStart=start;sub.currentPeriodEnd=start+next.months*30*86400;sub.cancelAtPeriodEnd=false;
+  const cust=sub.customer;this.invoice(id,cust,'paid',{reason:'subscription_update',amount:Math.max(next.amount-credit,0)});this.lastCredit=credit;return {...sub};}
+ failUpgrade=false;lastCredit=0;
+ async scheduleChange(id:string,price:string){const sched=this.id('sub_sched');this.subs.get(id)!.scheduleId=sched;this.scheduled.set(id,price);return sched;}
+ async releaseSchedule(scheduleId:string){for(const [id,sub] of this.subs)if(sub.scheduleId===scheduleId){sub.scheduleId=null;this.scheduled.delete(id);}}
+ async setTrialEnd(id:string,trialEnd:number|'now'){const sub=this.subs.get(id)!;
+  if(trialEnd==='now'){const start=Math.floor(Date.now()/1000);sub.status='active';sub.trialEnd=null;sub.currentPeriodStart=start;sub.currentPeriodEnd=start+this.months(sub.priceId!)*30*86400;this.invoice(id,sub.customer,'paid',{reason:'subscription_cycle'});}
+  else{sub.status='trialing';sub.trialEnd=trialEnd;sub.currentPeriodEnd=trialEnd;}
+  return {...sub};}
+ // Simulates the renewal: a scheduled downgrade takes effect, otherwise the same price continues.
+ renew(id:string,start:number,end:number){const sub=this.subs.get(id)!;const next=this.scheduled.get(id);if(next){sub.priceId=next;this.scheduled.delete(id);}sub.currentPeriodStart=start;sub.currentPeriodEnd=end;return this.invoice(id,sub.customer,'paid',{reason:'subscription_cycle'});}
  async listSubscriptions(){return {data:[...this.subs.values()].map(s=>({...s})),hasMore:false};}
  async retrieveInvoiceSubscription(id:string){return this.invoices.get(id)?.subscription??null;}
  async latestPaidCharge(sub:string){return [...this.invoices.values()].reverse().find(i=>i.subscription===sub&&i.status==='paid')?.charge??null;}
@@ -31,7 +46,7 @@ export class FakeStripe implements StripeGateway {
  async createPortalSession({customer}:{customer:string}){return {url:`https://billing.stripe.test/${customer}`};}
  // Simulates the customer paying on the hosted checkout page.
  pay(sessionId:string,start:number,end:number){const s=this.sessions.get(sessionId)!;const sub=this.id('sub');s.subscription=sub;
-  this.subs.set(sub,{id:sub,status:'active',customer:s.customer,priceId:s.price,currentPeriodStart:start,currentPeriodEnd:end,cancelAtPeriodEnd:false,metadata:{user_id:s.userId,plan_id:s.planId,...(s.sittingId?{sitting_id:s.sittingId}:{})}});
+  this.subs.set(sub,{id:sub,status:'active',customer:s.customer,priceId:s.price,currentPeriodStart:start,currentPeriodEnd:end,cancelAtPeriodEnd:false,itemId:this.id('si'),scheduleId:null,trialEnd:null,metadata:{user_id:s.userId,plan_id:s.planId,...(s.sittingId?{sitting_id:s.sittingId}:{})}});
   const list=this.prices.get(s.price)!.amount,promo=s.promotionCode?this.promos.get(s.promotionCode)!:null,c=promo?this.coupons.get(promo.coupon)!:null;
   const discount=c?(c.percentOff!==null?Math.round(list*c.percentOff/100):Math.min(list,c.amountOffCents!)):0;
   return {sub,invoice:this.invoice(sub,s.customer,'paid',{reason:'subscription_create',amount:list-discount,discount,promo:s.promotionCode??null,coupon:promo?.coupon??null})};}

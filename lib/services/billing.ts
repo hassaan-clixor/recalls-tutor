@@ -135,7 +135,7 @@ export async function syncSubscription(db:Database,gateway:StripeGateway,stripeS
  const [plan]=await db.query<{id:string;exam_id:string}>('SELECT id,exam_id FROM plans WHERE stripe_price_id=$1',[s.priceId]);
  if(!plan)throw new Error(`Subscription ${s.id} uses a price that is not linked to any plan.`);
  return db.transaction(async tx=>{
-  const [existing]=await tx.query<{id:string;user_id:string;access_hold:string|null;entitlement_id:string|null}>('SELECT id,user_id,access_hold,entitlement_id FROM subscriptions WHERE stripe_subscription_id=$1 FOR UPDATE',[s.id]);
+  const [existing]=await tx.query<{id:string;user_id:string;access_hold:string|null;entitlement_id:string|null;paused_until:string|null;paused_access_until:string|null;pending_plan_id:string|null}>('SELECT id,user_id,access_hold,entitlement_id,paused_until,paused_access_until,pending_plan_id FROM subscriptions WHERE stripe_subscription_id=$1 FOR UPDATE',[s.id]);
   let userId=existing?.user_id??null;
   if(!userId){
    const candidates=[s.metadata.user_id,userHint].filter((v):v is string=>typeof v==='string'&&/^[0-9a-f-]{36}$/i.test(v));
@@ -144,10 +144,13 @@ export async function syncSubscription(db:Database,gateway:StripeGateway,stripeS
    else for(const id of candidates)if((await tx.query('SELECT 1 FROM app_users WHERE id=$1',[id])).length){userId=id;break;}
   }
   if(!userId)throw new Error(`Subscription ${s.id} cannot be matched to an account.`);
-  const hold=existing?.access_hold??null,window=accessWindow(s,hold),start=new Date(s.currentPeriodStart*1000);
+  const hold=existing?.access_hold??null,start=new Date(s.currentPeriodStart*1000);
+  // A pause is a Stripe trial that moves the next charge out. Access stops at the end of the period that was already paid.
+  const paused=Boolean(existing?.paused_until&&existing.paused_access_until&&s.status==='trialing'&&new Date(existing.paused_until).getTime()>Date.now()&&!hold);
+  const window=paused?{endsAt:new Date(existing!.paused_access_until!),graceUntil:null}:accessWindow(s,hold);
   const values=[s.status,start.toISOString(),new Date(s.currentPeriodEnd*1000).toISOString(),s.cancelAtPeriodEnd,window.graceUntil?.toISOString()??null,plan.id];
   const [row]=existing
-   ?await tx.query<{id:string}>('UPDATE subscriptions SET status=$2,current_period_start=$3,current_period_end=$4,cancel_at_period_end=$5,grace_until=$6,plan_id=$7,updated_at=now() WHERE id=$1 RETURNING id',[existing.id,...values])
+   ?await tx.query<{id:string}>('UPDATE subscriptions SET status=$2,current_period_start=$3,current_period_end=$4,cancel_at_period_end=$5,grace_until=$6,plan_id=$7,schedule_id=$8,pending_plan_id=CASE WHEN $8::text IS NOT NULL AND pending_plan_id IS DISTINCT FROM $7 THEN pending_plan_id END,paused_until=CASE WHEN $9::boolean THEN paused_until END,paused_access_until=CASE WHEN $9::boolean THEN paused_access_until END,updated_at=now() WHERE id=$1 RETURNING id',[existing.id,...values,s.scheduleId??null,paused])
    :await tx.query<{id:string}>('INSERT INTO subscriptions(user_id,exam_id,stripe_subscription_id,stripe_customer_id,status,current_period_start,current_period_end,cancel_at_period_end,grace_until,plan_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id',[userId,plan.exam_id,s.id,s.customer,...values]);
   let entitlementId=existing?.entitlement_id??null;
   if(window.endsAt) {

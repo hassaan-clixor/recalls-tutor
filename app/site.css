@@ -383,3 +383,7 @@ html{scrollbar-color:var(--line-2) var(--bg)}
 .lead-form input[type=email]{min-height:48px;padding:0 14px;border-radius:var(--r-ctl);border:1px solid var(--line-2);background:var(--surface);color:var(--text);font:inherit}
 .lead-form .lead-consent{display:flex;gap:10px;align-items:flex-start;font-weight:400}.lead-form .lead-consent input{margin-top:4px}
 .lead-trap{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}.lead-error{color:var(--no)}
+
+.plan-changes{display:grid;gap:12px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line,#e5e7eb);font-size:.92rem}
+.plan-changes ul{display:flex;flex-wrap:wrap;gap:8px;list-style:none;padding:0;margin:8px 0 0}
+.plan-changes span{color:var(--muted,#667085)}
